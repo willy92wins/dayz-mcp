@@ -245,6 +245,9 @@ class IdleWarden:
         self._retry_at: tuple[str, float] | None = None
         self._key_of_attempt: tuple[object, ...] | None = None
         self._baseline: tuple[tuple[object, ...], ...] = ()
+        # The records gone when the run was adopted (df05 / Sol r1 P2-1).
+        # The close guard pins this set: a record gone since is a change.
+        self._gone_baseline: tuple[tuple[object, ...], ...] = ()
         self._human_mark: float | None = None
         self._uncertain_mark: float | None = None
         self._launcher_mark: float | None = None
@@ -308,6 +311,7 @@ class IdleWarden:
         self._dead = dead
         self._players_gone = False
         self._silent = False
+        self._gone_baseline = ()
         self._launch = launch
         self.operation_id = uuid.uuid4().hex
         status, body = self.coordinator.enqueue(
@@ -387,6 +391,10 @@ class IdleWarden:
         if baseline is None:
             return self._fail(run_id, "run_missing")
         self._baseline = baseline
+        gone_baseline = self.lifecycle.registered_gone_identities(run_id)
+        if gone_baseline is None:
+            return self._fail(run_id, "run_missing")
+        self._gone_baseline = gone_baseline
         self._human_mark = self.lifecycle.human_input_at(run_id)
         self._uncertain_mark = self.lifecycle.uncertain_input_at(run_id)
         self._launcher_mark = self.lifecycle.launcher_request_at(run_id)
@@ -1297,6 +1305,27 @@ class IdleWarden:
             return True
         return False
 
+    def _gone_pin(
+        self, run_id: str, operation: str
+    ) -> tuple[tuple[object, ...], ...]:
+        """The gone set a guard with ``allow_gone`` authorises, pinned once.
+
+        A close may only find gone the records already gone at adoption. The
+        fallback stop runs after the warden's own WM_CLOSE, so a player record
+        (client, offline) that exited since adoption is pinned too. Anything
+        else gone is a change and refuses. Doubt pins nothing.
+        """
+
+        pinned = set(self._gone_baseline)
+        if operation == "stop":
+            players = self.lifecycle.registered_gone_identities(
+                run_id, roles=_PLAYER_ROLES
+            )
+            if players is None:
+                return ()
+            pinned.update(players)
+        return tuple(sorted(pinned))
+
     def _destruction_guard(
         self, run_id: str, operation: str, *, allow_gone: bool
     ) -> dict[str, object]:
@@ -1313,6 +1342,9 @@ class IdleWarden:
             "run_id": run_id,
             "settings_path": str(self.settings_path),
         }
+        if allow_gone:
+            # Sol r1 P2-1: allow_gone is bounded to this pinned set.
+            guard["gone"] = self._gone_pin(run_id, operation)
         # P1-4: a close that skipped the warning because the bound server
         # named zero players must prove, at the guard immediately before the
         # first WM_CLOSE, that the binding is still the BOUND pin it started

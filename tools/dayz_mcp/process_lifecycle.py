@@ -2799,6 +2799,18 @@ def _newest_gone(
     return best
 
 
+def _registered_identity(record: ProcessRecord) -> tuple[object, ...]:
+    """The identity of one registered record: pid and creation time first."""
+
+    return (
+        record.pid,
+        record.creation_time_utc,
+        record.executable_sha256,
+        record.command_line_sha256,
+        record.role,
+    )
+
+
 def _role_profiles_folder(run: RunRecord, role: str) -> str | None:
     """The run's profile folder of one role: its own, or the same leaf on the other side."""
     folder, sibling = ProcessLifecycle._run_profiles_folders(run)
@@ -10405,17 +10417,32 @@ class ProcessLifecycle:
         if run is None:
             return None
         return tuple(
-            sorted(
-                (
-                    record.pid,
-                    record.creation_time_utc,
-                    record.executable_sha256,
-                    record.command_line_sha256,
-                    record.role,
-                )
-                for record in run.processes
-            )
+            sorted(_registered_identity(record) for record in run.processes)
         )
+
+    def registered_gone_identities(
+        self,
+        run_id: str,
+        *,
+        roles: frozenset[str] | None = None,
+    ) -> tuple[tuple[object, ...], ...] | None:
+        """Identities of the registered records classified gone right now.
+
+        ``roles``, when given, keeps only records of those roles. None when
+        the run is absent. Read-only: one guard snapshot per record, the
+        same classification ``_idle_destruction_refusal`` reads.
+        """
+
+        run = self.manifest.get(run_id)
+        if run is None:
+            return None
+        gone: list[tuple[object, ...]] = []
+        for record in run.processes:
+            if roles is not None and record.role not in roles:
+                continue
+            if self._classify_registered_process(record)[0] == "gone":
+                gone.append(_registered_identity(record))
+        return tuple(sorted(gone))
 
     def registered_process_kinds(self, run_id: str) -> dict[str, int] | None:
         """owned/gone/foreign/unknown counts. None when the run is gone."""
@@ -10605,7 +10632,9 @@ class ProcessLifecycle:
         The switch, the FIFO stamp, the input anchors and the NativeProcessGuard
         snapshot are this check. ``operation`` refuses this target and every
         later one. ``target`` refuses only this target. Before the first effect,
-        any doubt is ``operation``.
+        any doubt is ``operation``: a gone record that ``allow_gone`` lets
+        through once something was acted on is still an ``operation`` refusal
+        when it is the first target, because nothing was done yet.
         """
 
         try:
@@ -10629,8 +10658,6 @@ class ProcessLifecycle:
             return ("operation", "anchor_changed")
         if kind == "owned":
             return None
-        if kind == "gone" and guard.get("allow_gone") is True:
-            return ("target", "process_not_found")
         if first:
             return ("operation", reason or "process_identity_mismatch")
         if kind == "gone":
@@ -10645,7 +10672,10 @@ class ProcessLifecycle:
         """None when the whole registered set still matches the warden's authorization.
 
         Any foreign, unknown, or (when closing) gone process refuses the
-        operation. Callers must not then act on the processes that still match.
+        operation. ``allow_gone`` accepts gone records only from the set the
+        guard pins when it is built (``gone``): a record that went gone since
+        then is a change of the set, not a gap, and refuses. Callers must not
+        then act on the processes that still match.
         """
 
         allow_gone = guard.get("allow_gone") is True
@@ -10667,7 +10697,9 @@ class ProcessLifecycle:
             if current_pin != guard.get("binding_pin"):
                 return "binding_changed"
         expected = guard.get("expected")
-        if not isinstance(expected, tuple):
+        if not isinstance(expected, tuple) or not all(
+            isinstance(item, tuple) for item in expected
+        ):
             return "process_changed"
         buckets, reason = self._partition_registered_processes(run.processes)
         if buckets["unknown"]:
@@ -10676,13 +10708,7 @@ class ProcessLifecycle:
             return "process_identity_mismatch"
         if buckets["gone"] and not allow_gone:
             return "process_changed"
-        identity = lambda record: (
-            record.pid,
-            record.creation_time_utc,
-            record.executable_sha256,
-            record.command_line_sha256,
-            record.role,
-        )
+        identity = _registered_identity
         if not allow_gone:
             if not buckets["owned"]:
                 return "process_changed"
@@ -10690,14 +10716,26 @@ class ProcessLifecycle:
             if current != expected:
                 return "process_changed"
             return None
-        owned = tuple(
-            sorted(
-                identity(record)
-                for record in run.processes
-                if self._classify_registered_process(record)[0] == "owned"
-            )
-        )
-        if not set(owned) <= set(expected):
+        pinned_gone = guard.get("gone")
+        if not isinstance(pinned_gone, tuple) or not all(
+            isinstance(item, tuple) for item in pinned_gone
+        ):
+            return "process_changed"
+        expected_set = set(expected)
+        pinned_set = set(pinned_gone)
+        if not pinned_set <= expected_set:
+            return "process_changed"
+        owned_pids = set(buckets["owned"])
+        gone_pids = set(buckets["gone"])
+        owned = {
+            identity(record) for record in run.processes if record.pid in owned_pids
+        }
+        gone = {
+            identity(record) for record in run.processes if record.pid in gone_pids
+        }
+        if not owned <= expected_set:
+            return "process_changed"
+        if not gone <= pinned_set:
             return "process_changed"
         return None
 
