@@ -112,19 +112,28 @@ def post_wm_close(
 ) -> bool:
     """Queue WM_CLOSE with PostMessageW. Never SendMessage.
 
-    ``before_post`` runs after the Win32 PID read and immediately before
-    PostMessageW. Nothing else runs between that callback and the syscall.
-    A result other than True does not post. Callers that omit it keep the
-    previous PID check and post.
+    ``before_post`` runs after the Win32 PID read of ``expected_pid``; a
+    result other than True does not post. The owner is read again right after
+    ``before_post``, immediately before PostMessageW, and both reads must
+    match ``expected_pid``: a window that changed owner while the callback ran
+    is not posted to. Callers that omit ``before_post`` keep the previous PID
+    check right before the post.
     """
     api = fns if fns is not None else real_win32()
-    observed: int | None = None
-    if expected_pid is not None or before_post is not None:
-        observed = int(api.window_pid(hwnd))
-    if before_post is not None and before_post() is not True:
-        return False
-    if expected_pid is not None and observed != int(expected_pid):
-        return False
+    before: int | None = None
+    if before_post is not None:
+        if expected_pid is not None:
+            before = int(api.window_pid(hwnd))
+        if before_post() is not True:
+            return False
+    if expected_pid is not None:
+        expected = int(expected_pid)
+        if before is not None and before != expected:
+            return False
+        # The HWND can change owner while before_post runs: read it again
+        # right before PostMessageW.
+        if int(api.window_pid(hwnd)) != expected:
+            return False
     return bool(api.post_message(int(hwnd), WM_CLOSE, 0, 0))
 
 

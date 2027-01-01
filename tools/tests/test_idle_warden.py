@@ -20,7 +20,7 @@ _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
-from dayz_mcp import dayz_test_tool
+from dayz_mcp import dayz_test_tool, window_close
 from dayz_mcp.idle_warden import (
     EXIT_WAIT_S,
     WARNING_RETRY_S,
@@ -1947,13 +1947,15 @@ class IdleWardenTest(unittest.TestCase):
         """Run ``action`` on the PID read inside the first ``post_wm_close``."""
 
         original = self.lifecycle.window_fns
-        reads = {"n": 0}
+        fired = {"done": False}
 
         def window_pid(hwnd: int) -> int:
-            reads["n"] += 1
-            # Two processes, two windows listed, then the first post's PID read.
-            if reads["n"] == 5:
+            if (
+                not fired["done"]
+                and sys._getframe(1).f_code.co_name == "post_wm_close"
+            ):
                 self.assertEqual(self.windows.posted, [])
+                fired["done"] = True
                 action()
             return original.window_pid(hwnd)
 
@@ -2056,6 +2058,83 @@ class IdleWardenTest(unittest.TestCase):
         stored = self.store.get("run-x")
         self.assertNotEqual(stored.state, "EXITED")
         self.assertIsNone(stored.owner_session_id)
+
+    def _idle_close_guard(self, run: RunRecord) -> dict[str, object]:
+        return {
+            "operation": "close",
+            "session_id": "idle-close-guard",
+            "run_id": run.run_id,
+            "expected": tuple(
+                sorted(
+                    (
+                        record.pid,
+                        record.creation_time_utc,
+                        record.executable_sha256,
+                        record.command_line_sha256,
+                        record.role,
+                    )
+                    for record in run.processes
+                )
+            ),
+            "allow_gone": False,
+            "settings_path": self.settings,
+            "wall": 0.0,
+        }
+
+    def test_window_owner_change_during_the_boundary_check_posts_nothing(self) -> None:
+        # The PID read before the boundary callback is stale by the time the
+        # syscall runs: the owner is read again right before PostMessageW.
+        self.add_run()
+        self.enable()
+        run = self.store.get("run-x")
+        assert run is not None
+        guard = self._idle_close_guard(run)
+        original = self.lifecycle._idle_effect_boundary
+        moved = {"done": False}
+
+        def boundary(run_record, run_id, guard_view, record, *, first):
+            result = original(run_record, run_id, guard_view, record, first=first)
+            if not moved["done"]:
+                # The window the check just allowed changes owner before the post.
+                self.windows.hwnd_of[9999] = self.windows.hwnd_of.pop(record.pid)
+                moved["done"] = True
+            return result
+
+        self.lifecycle._idle_effect_boundary = boundary  # type: ignore[method-assign]
+        result = self.lifecycle._close_with_idle_guard(run, "run-x", guard)
+        self.assertEqual(result, {"error": "window_not_posted", "run_id": "run-x"})
+        self.assertEqual(self.windows.posted, [])
+
+    def test_windows_are_listed_once_for_every_authorised_pid(self) -> None:
+        self.add_run()
+        self.enable()
+        run = self.store.get("run-x")
+        assert run is not None
+        guard = self._idle_close_guard(run)
+        original = self.lifecycle.window_fns
+        enums = {"n": 0}
+
+        def enum_windows(callback):
+            enums["n"] += 1
+            return original.enum_windows(callback)
+
+        self.lifecycle.window_fns = Win32WindowFns(
+            enum_windows,
+            original.window_pid,
+            original.is_visible,
+            original.post_message,
+        )
+        result = self.lifecycle._close_with_idle_guard(run, "run-x", guard)
+        self.assertEqual(enums["n"], 1)
+        self.assertEqual(
+            result,
+            {
+                "run_id": "run-x",
+                "server": {"pid": 801, "windows_found": 1, "windows_posted": 1},
+                "client": {"pid": 802, "windows_found": 1, "windows_posted": 1},
+            },
+        )
+        self.assertEqual(self.windows.posted, [(1802, 16), (1801, 16)])
 
     def test_identity_change_between_terminates_is_partial_stop(self) -> None:
         self.abandon()
@@ -3147,6 +3226,69 @@ class FrozenServerTests(_NoPlayersBase):
 
         self.assertEqual(queries["n"], 2)
         self.assertEqual(self.h.windows.posted, [])
+
+
+class PostWmCloseOwnerTest(unittest.TestCase):
+    """post_wm_close reads the HWND owner again right before PostMessageW."""
+
+    def _fns(self, owners: dict[int, int], posted: list[int]) -> Win32WindowFns:
+        def enum_windows(_callback) -> bool:
+            return True
+
+        def window_pid(hwnd: int) -> int:
+            return owners.get(hwnd, 0)
+
+        def is_visible(_hwnd: int) -> bool:
+            return True
+
+        def post_message(hwnd: int, msg: int, wparam: int, lparam: int) -> bool:
+            posted.append(int(hwnd))
+            return True
+
+        return Win32WindowFns(enum_windows, window_pid, is_visible, post_message)
+
+    def test_owner_change_while_before_post_runs_does_not_post(self) -> None:
+        owners = {7: 100}
+        posted: list[int] = []
+        fns = self._fns(owners, posted)
+
+        def before_post() -> bool:
+            owners[7] = 200
+            return True
+
+        self.assertFalse(
+            window_close.post_wm_close(
+                7, fns=fns, expected_pid=100, before_post=before_post
+            )
+        )
+        self.assertEqual(posted, [])
+
+    def test_same_owner_after_before_post_posts(self) -> None:
+        owners = {7: 100}
+        posted: list[int] = []
+        reads: list[int] = []
+
+        def window_pid(hwnd: int) -> int:
+            reads.append(int(hwnd))
+            return owners.get(hwnd, 0)
+
+        base = self._fns(owners, posted)
+        fns = Win32WindowFns(
+            base.enum_windows, window_pid, base.is_visible, base.post_message
+        )
+        self.assertTrue(
+            window_close.post_wm_close(
+                7, fns=fns, expected_pid=100, before_post=lambda: True
+            )
+        )
+        self.assertEqual(posted, [7])
+        self.assertEqual(reads, [7, 7])
+
+    def test_a_window_owned_by_another_pid_before_the_check_does_not_post(self) -> None:
+        posted: list[int] = []
+        fns = self._fns({7: 200}, posted)
+        self.assertFalse(window_close.post_wm_close(7, fns=fns, expected_pid=100))
+        self.assertEqual(posted, [])
 
 
 class GonePinTests(_NoPlayersBase):

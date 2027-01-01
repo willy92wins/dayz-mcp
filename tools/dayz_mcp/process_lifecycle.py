@@ -10784,24 +10784,23 @@ class ProcessLifecycle:
     ) -> dict[str, object]:
         """Post WM_CLOSE only when the boundary check still allows that window.
 
-        Windows are listed first. The binding check runs inside
-        ``post_wm_close``, after that window's PID read and immediately
-        before PostMessageW.
+        Windows are listed once for every authorised PID, crash reporters
+        excluded. The binding check runs inside ``post_wm_close``, after that
+        window's PID read; the owner is read again right before PostMessageW.
         """
 
         fns = getattr(self, "window_fns", None)
+        records = [
+            record for record in run.processes if record.role != "crash_reporter"
+        ]
         listed: list[tuple[ProcessRecord, list[tuple[int, int]]]] = []
-        for record in run.processes:
-            if record.role == "crash_reporter":
-                continue
-            listed.append(
-                (
-                    record,
-                    window_close.list_visible_top_level_windows(
-                        (record.pid,), fns=fns
-                    ),
-                )
-            )
+        if records:
+            by_pid: dict[int, list[tuple[int, int]]] = {}
+            for hwnd, pid in window_close.list_visible_top_level_windows(
+                (record.pid for record in records), fns=fns
+            ):
+                by_pid.setdefault(int(pid), []).append((int(hwnd), int(pid)))
+            listed = [(record, by_pid.get(record.pid, [])) for record in records]
         refusal = self._idle_destruction_refusal(run, guard)
         if refusal is not None:
             return {"error": refusal, "run_id": run_id}
