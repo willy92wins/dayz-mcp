@@ -402,6 +402,44 @@ class BoxUseStateTest(unittest.TestCase):
         row = self.row(now)
         self.assertEqual((row["use_state"], row["use_reason"]), ("abandoned", "client_gone"))
 
+    def test_a_client_gone_by_identity_but_still_listed_without_a_bridge_is_abandoned(
+        self,
+    ) -> None:
+        # #659: the diag census still lists the client pid, the identity guard
+        # reads it gone. It used to read alive and keep the run idle_waiting.
+        self.add_run()
+        self.guard.snapshots[802] = {"error": "process_not_found", "exit_code": 4}
+        now = time.time() + RUN_IDLE_CUT_S + 1.0
+        row = self.row(now)
+        self.assertEqual((row["use_state"], row["use_reason"]), ("abandoned", "client_gone"))
+
+    def test_a_client_gone_by_identity_but_still_listed_of_an_older_generation_is_abandoned(
+        self,
+    ) -> None:
+        # #659: same with the run of another generation, which read
+        # idle_waiting/previous_generation and was never a warden candidate.
+        self.add_run(generation="gen-before")
+        self.bindings.bound.add("run-x")
+        self.guard.snapshots[802] = {"error": "process_not_found", "exit_code": 4}
+        start = time.time()
+        now = start + RUN_IDLE_CUT_S + 1.0
+        self.healthy_signal(start, now)
+        row = self.row(now)
+        self.assertEqual((row["use_state"], row["use_reason"]), ("abandoned", "client_gone"))
+
+    def test_a_reused_client_pid_still_listed_is_not_read_as_gone(self) -> None:
+        # #659 boundary: a complete identity that does not match is foreign,
+        # not gone. The warden refuses a foreign identity, so it stays as
+        # before (alive while the census lists the pid).
+        self.add_run()
+        reused = dict(self.guard.snapshots[802])
+        reused["creation_time_utc"] = "2026-07-15T09:09:09.0000000Z"
+        self.guard.snapshots[802] = reused
+        start = time.time()
+        now = start + RUN_IDLE_CUT_S + 1.0
+        self.healthy_signal(start, now)
+        self.assertEqual(self.row(now)["use_reason"], "bridge_not_ready")
+
     def test_a_server_alone_is_a_dead_client(self) -> None:
         self.add_run(processes=[process(801, role="server")])
         now = time.time() + RUN_IDLE_CUT_S + 1.0
