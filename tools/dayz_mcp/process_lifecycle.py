@@ -10462,8 +10462,9 @@ class ProcessLifecycle:
         name is ``<pid>:<role>`` for a launched role that is still owned,
         still unclassified, or still listed by the diag scan, and
         ``<pid>:diag`` for any other diag process. A diag process of another
-        install or of another holder (``_not_of_run``) does not block the reap
-        and is not named. Does not terminate.
+        install, of another holder, or whose pid the identity guard reports
+        gone (``_not_of_run``) does not block the reap and is not named. Does
+        not terminate.
         """
 
         run = self.manifest.get(run_id)
@@ -12173,7 +12174,8 @@ class ProcessLifecycle:
         self, run: RunRecord
     ) -> tuple[bool, str, list[dict[str, object]]]:
         """No DayZ the diag probe lists can be a survivor of ``run``, and the
-        processes that hold the reap when one can."""
+        processes that hold the reap when one can. A pid the identity guard
+        reports gone holds nothing, however the scan still lists it."""
         reason, observed = self._diag_snapshot()
         if reason is not None or observed is None:
             return False, reason or "diag_snapshot_unknown", []
@@ -12205,10 +12207,21 @@ class ProcessLifecycle:
         }
 
     def _not_of_run(self, run: RunRecord, pid: int) -> bool:
-        """True only when evidence shows pid is not an unregistered survivor of run."""
+        """True only when evidence shows pid is not an unregistered survivor of run.
+
+        A pid the identity guard reports gone (``process_not_found``) holds no
+        live process: the diag scan is a name census and can still list a
+        process that has exited while a handle keeps it, or a reused pid.
+        Neither is a survivor of ``run``. Any other answer from the guard (a
+        live identity, a mismatching one, an unavailable guard) is not proof of
+        death and the other evidence still decides.
+        """
         if self._of_another_install(pid):
             return True
-        accounted = self._of_another_holder(run, pid)
+        actual = self._guard_snapshot(pid)
+        if self._guard_gone(actual):
+            return True
+        accounted = self._of_another_holder(run, pid, actual)
         if accounted is None:
             # A holder record of this instance names this run, or cannot be read.
             return False
@@ -12216,7 +12229,30 @@ class ProcessLifecycle:
             return True
         return self._of_another_profiles_folder(run, pid)
 
-    def _of_another_holder(self, run: RunRecord, pid: int) -> bool | None:
+    def _guard_snapshot(self, pid: int) -> object:
+        try:
+            return self.guard.snapshot(pid)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _guard_gone(actual: object) -> bool:
+        """True only for the identity guard's answer that pid holds no process."""
+        return (
+            isinstance(actual, dict)
+            and actual.get("error") == "process_not_found"
+            and actual.get("exit_code") == 4
+        )
+
+    @staticmethod
+    def _snapshot_created(pid: int, actual: object) -> float | None:
+        if not isinstance(actual, dict) or actual.get("pid") != pid:
+            return None
+        return _utc_epoch(actual.get("creation_time_utc"))
+
+    def _of_another_holder(
+        self, run: RunRecord, pid: int, actual: object
+    ) -> bool | None:
         """True when another holder of the box accounts for pid
         (fb-20261222-172046-9956). None when a holder record of this instance
         stands in the way: it names this run, or it cannot be read. False when
@@ -12239,7 +12275,7 @@ class ProcessLifecycle:
         that cannot be read. A creation time that cannot be read leaves the
         turn out.
         """
-        created = self._process_created(pid)
+        created = self._snapshot_created(pid, actual)
         try:
             holder = box_holder.holder_for_pid(pid, created=created)
             if holder is box_holder.UNKNOWN_HOLDER:

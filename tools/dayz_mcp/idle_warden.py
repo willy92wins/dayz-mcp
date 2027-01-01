@@ -16,6 +16,8 @@ and a server that names players before the close still vetoes it. After a succes
 the warden waits, within ``EXIT_WAIT_S``, until every launched role has exited
 the process-guard snapshot, then reaps. ``run_not_reapable`` while a process
 of the run is still alive waits and retries until that budget is spent. A
+diag-scan row for a pid the identity guard reports gone is not a witness: the
+scan is a name census and does not hold the reap or name a process. A
 rejection whose next read is known and empty is one more reap, still before
 the deadline. No reap starts once the budget is spent. The lease is the
 normal queue plus a live wait (D-19), with the coordinator's WAL and audit
