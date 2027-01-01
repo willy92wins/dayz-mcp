@@ -213,10 +213,10 @@ class AppendRetireRegressionTest(unittest.TestCase):
         )
         self.assertEqual(variant.count("ui_menu_set,ui_pause"), 1)
         variant = variant.replace("ui_menu_set,ui_pause", "ui_menu_set,ui_new_set,ui_pause", 1)
-        self.assertEqual(variant.count('CLIENT_POLL_CAPS_MASK = "1.3ffffffffffff"'), 1)
+        self.assertEqual(variant.count('CLIENT_POLL_CAPS_MASK = "1.7ffffffffffff"'), 1)
         variant = variant.replace(
-            'CLIENT_POLL_CAPS_MASK = "1.3ffffffffffff"',
             'CLIENT_POLL_CAPS_MASK = "1.7ffffffffffff"',
+            'CLIENT_POLL_CAPS_MASK = "1.fffffffffffff"',
             1,
         )
         self.assertNotEqual(variant, source)
@@ -224,13 +224,13 @@ class AppendRetireRegressionTest(unittest.TestCase):
         CAPABILITY_MASK_TABLES["client"][1] = CLIENT_CAPABILITY_BITS + ("ui_new_set",)
         try:
             constant = _mask_constant(variant, "CLIENT_POLL_CAPS_MASK")
-            self.assertEqual(constant, "1.7ffffffffffff")
+            self.assertEqual(constant, "1.fffffffffffff")
             census = _const_census(variant, "CLIENT_POLL_CAPS")
             names, reason = parse_capability_mask("client", constant)
             self.assertEqual(reason, "ok")
             self.assertEqual(set(names), set(census))
             self.assertEqual(set(names), set(client_dispatch_census(variant)))
-            self.assertEqual(len(names), 51)
+            self.assertEqual(len(names), 52)
             self.assertEqual(encode_capability_mask("client", census), constant)
             self.assertEqual(
                 _translated_poll_names(self, "MCPClientBridge.c", variant, "client"),
@@ -308,7 +308,7 @@ class EquivalenceTest(unittest.TestCase):
         _poll(legacy, "server", caps=SERVER_CAPS_TODAY, ach=server_ach, xai=xai)
         _poll(legacy, "client", caps=",".join(sorted(CLIENT_CAPABILITY_BITS)))
         _poll(masked, "server", cm=SERVER_CM_TODAY, ach=server_ach, xai=xai)
-        _poll(masked, "client", cm="1.3ffffffffffff")
+        _poll(masked, "client", cm="1.7ffffffffffff")
         return legacy, masked
 
     def test_cm_and_caps_are_equivalent(self) -> None:
@@ -356,7 +356,7 @@ class MixedPeersTest(unittest.TestCase):
     def test_server_caps_client_cm(self) -> None:
         state = _state()
         _poll(state, "server", caps=SERVER_CAPS_TODAY, ach=EXPECTED_SERVER_ARG_CONTRACT_HASH)
-        _poll(state, "client", cm="1.3ffffffffffff")
+        _poll(state, "client", cm="1.7ffffffffffff")
         compared, ready = _bridge_status(state)
         self.assertEqual(ready, {"ready": True, "reason": "ready"})
         for key in ("server_peer", "client_peer"):

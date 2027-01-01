@@ -336,7 +336,7 @@ class EnforceSourceTest(unittest.TestCase):
         self.assertIn(COMMAND, announced_caps(BRIDGE))
         self.assertEqual(set(announced_caps(BRIDGE)), set(dispatch_census(BRIDGE)))
         found = re.findall(r'CLIENT_POLL_CAPS_MASK\s*=\s*"([^"]*)"', BRIDGE)
-        self.assertEqual(found, ["1.3ffffffffffff"])
+        self.assertEqual(found, ["1.7ffffffffffff"])
         names, reason = parse_capability_mask("client", found[0])
         self.assertEqual(reason, "ok")
         self.assertEqual(set(names or ()), set(announced_caps(BRIDGE)))
@@ -357,7 +357,7 @@ class EnforceSourceTest(unittest.TestCase):
     def test_capability_tables_are_append_only_and_server_tables_unchanged(self) -> None:
         self.assertEqual(CLIENT_CAPABILITY_BITS[:46], BASE_CLIENT)
         self.assertEqual(CLIENT_CAPABILITY_BITS[46], COMMAND)
-        self.assertEqual(CLIENT_CAPABILITY_BITS[47:], ("ui_menu_set", "ui_map_set", "input_override"))
+        self.assertEqual(CLIENT_CAPABILITY_BITS[47:], ("ui_menu_set", "ui_map_set", "input_override", "client_perf"))
         self.assertEqual(SERVER_CAPABILITY_BITS[:48], SERVER_BITS)
         # #547 appended weapon_load after the 5ad8 tail; append-only, so the
         # earlier slots keep their index (and the mask its bits). The fourth
@@ -404,7 +404,7 @@ class CompatibilityTest(unittest.TestCase):
         self.assertNotIn(COMMAND, names or ())
         # Bits 47-48 (ui_menu_set, ui_map_set) are required client commands,
         # so the PBO that must still match is one that lacks only bit 46.
-        without_pinned = "1.3bfffffffffff"
+        without_pinned = "1.7bfffffffffff"
         names, reason = parse_capability_mask("client", without_pinned)
         self.assertEqual(reason, "ok")
         self.assertEqual(names, tuple(n for n in CLIENT_CAPABILITY_BITS if n != COMMAND))
@@ -456,7 +456,7 @@ class CompatibilityTest(unittest.TestCase):
 
     def test_current_client_receives_the_pinned_command(self) -> None:
         state = _state()
-        _poll_client(state, "1.3ffffffffffff")
+        _poll_client(state, "1.7ffffffffffff")
         status, body = state.enqueue_command(COMMAND, {"survivor_type": "SurvivorM_Manua"})
         self.assertEqual((status, body["peer"], body["cmd"]), (200, "client", COMMAND))
 

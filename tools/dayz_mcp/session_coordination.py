@@ -117,9 +117,11 @@ READ_ONLY_COMMANDS = frozenset(
         # resolves its network pairs is the same read, not a mutation.
         "action_cursor",
         "action_cursor_ids",
-        # Server reads: the frame rate over a window and the entity counts, a
-        # navmesh path between two points, and which players could see a point.
+        # Server and client reads: frame rate over a window (server also counts
+        # entities), a navmesh path between two points, and which players could
+        # see a point.
         "server_perf",
+        "client_perf",
         "nav_path_query",
         "players_visibility",
         # Server read of one scene's registry and its objects (165a).

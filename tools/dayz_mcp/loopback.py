@@ -169,6 +169,7 @@ CLIENT_COMMANDS = {
     "camera_set_focus",
     "camera_get",
     "chat_read",
+    "client_perf",
     "gameplay_state",
     "camera_path_play",
     "camera_path_release",
@@ -1859,6 +1860,7 @@ _CLIENT_ANNOUNCED_COMMANDS: dict[str, str] = {
     "camera_path_release": "bridge_capability_missing",
     "camera_set_focus": "bridge_capability_missing",
     "chat_read": "bridge_capability_missing",
+    "client_perf": "bridge_capability_missing",
     "gameplay_state": "bridge_capability_missing",
     "hud_set": "bridge_capability_missing",
     # input_trigger(kind="input") only: a 2.0 addon keeps kind=key.
@@ -3019,6 +3021,16 @@ _COMMAND_ARG_SCHEMAS: dict[str, _CommandSchema] = {
     # edge here with server.py's values. Every key travels: the bridge reads an
     # absent one as 0.
     "server_perf": _command_schema(
+        _schema_variant(
+            required=("window_s",),
+            validators={
+                "window_s": _reject_numeric_errors(
+                    _real_in_range(minimum=1.0, maximum=60.0)
+                ),
+            },
+        )
+    ),
+    "client_perf": _command_schema(
         _schema_variant(
             required=("window_s",),
             validators={

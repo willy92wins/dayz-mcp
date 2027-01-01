@@ -705,6 +705,7 @@ CLIENT_CAPABILITY_BITS: tuple[str, ...] = (
     "ui_menu_set",
     "ui_map_set",
     "input_override",
+    "client_perf",
 )
 CAPABILITY_MASK_TABLES: dict[str, dict[int, tuple[str, ...]]] = {
     "server": {CAPABILITY_MASK_EPOCH: SERVER_CAPABILITY_BITS},
@@ -878,6 +879,11 @@ _BRIDGE_COMMAND_TOOLS: dict[str, dict[str, str | None]] = {
         "camera_set": "camera_set",
         "camera_set_focus": None,  # sent by camera_set with the focus fields
         "chat_read": "chat_read",
+        # Reached through server_perf(peer="client"); the census comparator
+        # judges that tool by the server's server_perf alone, so an older
+        # client PBO still reads match and only peer="client" is refused via
+        # _CLIENT_ANNOUNCED_COMMANDS.
+        "client_perf": None,
         "dev_free_camera_set": "dev_free_camera_set",
         "engine_set": "engine_set",
         "gameplay_state": "gameplay_state",

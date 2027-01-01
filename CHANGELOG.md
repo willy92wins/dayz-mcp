@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `server_perf` gains `peer`: `"server"` (default, unchanged) or `"client"`. `peer="client"` sends the internal `client_perf` command to the client bridge over the same `window_s` (1 to 60 s), counts client frames with the same `GetTickTime` algorithm (average FPS over the measured window, minimum whole-second FPS, partial last second dropped, `insufficient_samples` dropping `avg_fps` and `min_fps`), and returns `avg_fps`, `min_fps`, `insufficient_samples` and `peer="client"` without `counts`. It requires no lease, does not touch window focus or the focus guard, and is kept across `lease_close_client` like `server_perf` on the server. One measurement runs at a time on the client: a second answers `busy`, and a client shutdown answers `timeout` for the running one. Appended to `CLIENT_CAPABILITY_BITS` (`CLIENT_POLL_CAPS_MASK` `1.7ffffffffffff`, `MCP_BRIDGE_VERSION` stays `13`); a client PBO built without `client_perf` answers `bridge_capability_missing`.
+
 ### Fixed
 
 - `use_state` now reads a client dead by its identity even when the diag census still lists its pid (#659). Before, that client read alive, so a run that was also `bridge_not_ready` or of an earlier generation stayed `idle_waiting` and the idle warden never picked it: no warning, no count, no close, until the pid stopped being listed. The identity guard's "gone" verdict is the same one the warden's close accepts; a pid reused by another process (a complete identity that does not match) or one the guard cannot read is not a death to close for, and reads as before.

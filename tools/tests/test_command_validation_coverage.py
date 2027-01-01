@@ -320,7 +320,7 @@ def _minimal_args(cmd: str) -> dict:
         return {"group_id": 1}
     if cmd == "action_cursor_ids":
         return {"net_low": [1], "net_high": [2], "run_token": "run"}
-    if cmd == "server_perf":
+    if cmd in {"server_perf", "client_perf"}:
         return {"window_s": 10.0}
     if cmd == "nav_path_query":
         return {"from": [0.0, 0.0, 0.0], "to": [1.0, 0.0, 1.0], "snap_radius": 2.0}

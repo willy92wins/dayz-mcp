@@ -389,6 +389,9 @@
           "window_s": {
             "type": "number"
           },
+          "peer": {
+            "type": "string"
+          },
           "timeout_s": {
             "type": "number"
           }
