@@ -689,11 +689,14 @@ class IdleWardenTest(unittest.TestCase):
         assert isinstance(detail, str)
         return detail
 
-    def test_role_exits_fifteen_seconds_after_close_is_orderly(self) -> None:
-        """A role the diag scan still sees for 15 s after WM_CLOSE is orderly.
+    def test_role_gone_by_identity_is_reaped_while_the_diag_scan_lists_it(self) -> None:
+        """Every role the guard reports gone is reaped without waiting for diag.
 
-        The guard reports the pid gone on the first exit poll. Reap stays
-        ``run_not_reapable`` until the scan drops the pid.
+        The diag scan is a name census: it can still list a pid the identity
+        guard answers process_not_found for (a process that exited while a
+        handle keeps it, or a reused pid). That row is not a survivor of the
+        run: the reap succeeds on the first poll inside ``EXIT_WAIT_S``
+        instead of ending in ``reap_failed`` at the deadline.
         """
 
         self.abandon()
@@ -704,26 +707,31 @@ class IdleWardenTest(unittest.TestCase):
                 return
             started.setdefault("at", self.mono)
             self.mark_guard_gone()
-            if self.mono - started["at"] >= 15.0:
-                self.live.clear()
 
         self.phases.append(hook)
         self.assertEqual(self.drive(poll_s=5.0), "orderly")
         self.assertIn("at", started)
-        waited = self.mono - started["at"]
-        self.assertGreaterEqual(waited, 10.0)
-        self.assertLessEqual(waited, 20.0)
+        self.assertLess(self.mono - started["at"], EXIT_WAIT_S)
+        # The diag census never stopped listing both roles.
+        self.assertEqual(self.live, [801, 802])
         self.assertTrue(self.windows.posted)
         self.assertEqual(self.guard.terminate_calls, [])
         self.assertEqual(self.store.get("run-x").state, "EXITED")
         self.assert_retired("orderly")
         self.assertIsNone(self.coordinator._active)
 
-    def test_role_alive_through_the_exit_budget_names_processes(self) -> None:
-        """The diag scan still sees both roles when EXIT_WAIT_S runs out."""
+    def test_a_diag_dayz_that_never_leaves_names_the_exit_budget(self) -> None:
+        """A DayZ the diag scan lists and no role accounts for holds the reap.
+
+        Every launched role is gone by identity, but the scan lists a DayZ of
+        this install nobody registered and the guard does not report gone.
+        It is not proven dead, so the reap is refused through ``EXIT_WAIT_S``
+        and the audit names it.
+        """
 
         self.abandon()
         started: dict[str, float] = {}
+        self.live.append(803)
 
         def hook(name: str, _warden: IdleWarden) -> None:
             if name != "waiting_exit":
@@ -737,10 +745,7 @@ class IdleWardenTest(unittest.TestCase):
         waited = self.mono - started["at"]
         self.assertGreaterEqual(waited, EXIT_WAIT_S)
         self.assertLess(waited, EXIT_WAIT_S + 1.0)
-        self.assertEqual(
-            self._fail_detail(),
-            "reap_failed; processes=801:server,802:client",
-        )
+        self.assertEqual(self._fail_detail(), "reap_failed; processes=803:diag")
         self.assertTrue(self.windows.posted)
         self.assertEqual(self.guard.terminate_calls, [])
         self.assertNotEqual(self.store.get("run-x").state, "EXITED")
@@ -755,6 +760,7 @@ class IdleWardenTest(unittest.TestCase):
         """
 
         self.abandon()
+        self.live.append(803)
         original = self.lifecycle.reap_dead_run
         calls: list[int] = []
 
@@ -785,6 +791,7 @@ class IdleWardenTest(unittest.TestCase):
         """Diag goes empty after reap's scan and before the warden reads it."""
 
         self.abandon()
+        self.live.append(803)
         original = self.lifecycle.reap_dead_run
         calls: list[int] = []
         started: dict[str, float] = {}
@@ -850,6 +857,7 @@ class IdleWardenTest(unittest.TestCase):
 
     def test_unknown_scan_after_rejection_does_not_retry(self) -> None:
         self.abandon()
+        self.live.append(803)
         original = self.lifecycle.reap_dead_run
         calls: list[int] = []
         started: dict[str, float] = {}
@@ -884,6 +892,7 @@ class IdleWardenTest(unittest.TestCase):
 
     def test_non_reapable_state_after_rejection_does_not_retry(self) -> None:
         self.abandon()
+        self.live.append(803)
         original = self.lifecycle.reap_dead_run
         calls: list[int] = []
         started: dict[str, float] = {}
@@ -922,6 +931,7 @@ class IdleWardenTest(unittest.TestCase):
         """A clock jump inside reap does not authorize a reap past EXIT_WAIT_S."""
 
         self.abandon()
+        self.live.append(803)
         original = self.lifecycle.reap_dead_run
         call_times: list[float] = []
         delayed = False
@@ -957,7 +967,7 @@ class IdleWardenTest(unittest.TestCase):
         self.assertGreater(self.mono - started["at"], EXIT_WAIT_S)
         self.assertEqual(
             self._fail_detail(),
-            "reap_failed; processes=801:server,802:client",
+            "reap_failed; processes=803:diag",
         )
         self.assertEqual(self.guard.terminate_calls, [])
         self.assertNotEqual(self.store.get("run-x").state, "EXITED")
