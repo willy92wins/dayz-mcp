@@ -689,11 +689,14 @@ class IdleWardenTest(unittest.TestCase):
         assert isinstance(detail, str)
         return detail
 
-    def test_role_exits_fifteen_seconds_after_close_is_orderly(self) -> None:
-        """A role the diag scan still sees for 15 s after WM_CLOSE is orderly.
+    def test_role_gone_by_identity_is_reaped_while_the_diag_scan_lists_it(self) -> None:
+        """Every role the guard reports gone is reaped without waiting for diag.
 
-        The guard reports the pid gone on the first exit poll. Reap stays
-        ``run_not_reapable`` until the scan drops the pid.
+        The diag scan is a name census: it can still list a pid the identity
+        guard answers process_not_found for (a process that exited while a
+        handle keeps it, or a reused pid). That row is not a survivor of the
+        run: the reap succeeds on the first poll inside ``EXIT_WAIT_S``
+        instead of ending in ``reap_failed`` at the deadline.
         """
 
         self.abandon()
@@ -704,26 +707,31 @@ class IdleWardenTest(unittest.TestCase):
                 return
             started.setdefault("at", self.mono)
             self.mark_guard_gone()
-            if self.mono - started["at"] >= 15.0:
-                self.live.clear()
 
         self.phases.append(hook)
         self.assertEqual(self.drive(poll_s=5.0), "orderly")
         self.assertIn("at", started)
-        waited = self.mono - started["at"]
-        self.assertGreaterEqual(waited, 10.0)
-        self.assertLessEqual(waited, 20.0)
+        self.assertLess(self.mono - started["at"], EXIT_WAIT_S)
+        # The diag census never stopped listing both roles.
+        self.assertEqual(self.live, [801, 802])
         self.assertTrue(self.windows.posted)
         self.assertEqual(self.guard.terminate_calls, [])
         self.assertEqual(self.store.get("run-x").state, "EXITED")
         self.assert_retired("orderly")
         self.assertIsNone(self.coordinator._active)
 
-    def test_role_alive_through_the_exit_budget_names_processes(self) -> None:
-        """The diag scan still sees both roles when EXIT_WAIT_S runs out."""
+    def test_a_diag_dayz_that_never_leaves_names_the_exit_budget(self) -> None:
+        """A DayZ the diag scan lists and no role accounts for holds the reap.
+
+        Every launched role is gone by identity, but the scan lists a DayZ of
+        this install nobody registered and the guard does not report gone.
+        It is not proven dead, so the reap is refused through ``EXIT_WAIT_S``
+        and the audit names it.
+        """
 
         self.abandon()
         started: dict[str, float] = {}
+        self.live.append(803)
 
         def hook(name: str, _warden: IdleWarden) -> None:
             if name != "waiting_exit":
@@ -737,10 +745,7 @@ class IdleWardenTest(unittest.TestCase):
         waited = self.mono - started["at"]
         self.assertGreaterEqual(waited, EXIT_WAIT_S)
         self.assertLess(waited, EXIT_WAIT_S + 1.0)
-        self.assertEqual(
-            self._fail_detail(),
-            "reap_failed; processes=801:server,802:client",
-        )
+        self.assertEqual(self._fail_detail(), "reap_failed; processes=803:diag")
         self.assertTrue(self.windows.posted)
         self.assertEqual(self.guard.terminate_calls, [])
         self.assertNotEqual(self.store.get("run-x").state, "EXITED")
@@ -755,6 +760,7 @@ class IdleWardenTest(unittest.TestCase):
         """
 
         self.abandon()
+        self.live.append(803)
         original = self.lifecycle.reap_dead_run
         calls: list[int] = []
 
@@ -785,6 +791,7 @@ class IdleWardenTest(unittest.TestCase):
         """Diag goes empty after reap's scan and before the warden reads it."""
 
         self.abandon()
+        self.live.append(803)
         original = self.lifecycle.reap_dead_run
         calls: list[int] = []
         started: dict[str, float] = {}
@@ -850,6 +857,7 @@ class IdleWardenTest(unittest.TestCase):
 
     def test_unknown_scan_after_rejection_does_not_retry(self) -> None:
         self.abandon()
+        self.live.append(803)
         original = self.lifecycle.reap_dead_run
         calls: list[int] = []
         started: dict[str, float] = {}
@@ -884,6 +892,7 @@ class IdleWardenTest(unittest.TestCase):
 
     def test_non_reapable_state_after_rejection_does_not_retry(self) -> None:
         self.abandon()
+        self.live.append(803)
         original = self.lifecycle.reap_dead_run
         calls: list[int] = []
         started: dict[str, float] = {}
@@ -922,6 +931,7 @@ class IdleWardenTest(unittest.TestCase):
         """A clock jump inside reap does not authorize a reap past EXIT_WAIT_S."""
 
         self.abandon()
+        self.live.append(803)
         original = self.lifecycle.reap_dead_run
         call_times: list[float] = []
         delayed = False
@@ -957,7 +967,7 @@ class IdleWardenTest(unittest.TestCase):
         self.assertGreater(self.mono - started["at"], EXIT_WAIT_S)
         self.assertEqual(
             self._fail_detail(),
-            "reap_failed; processes=801:server,802:client",
+            "reap_failed; processes=803:diag",
         )
         self.assertEqual(self.guard.terminate_calls, [])
         self.assertNotEqual(self.store.get("run-x").state, "EXITED")
@@ -3137,3 +3147,107 @@ class FrozenServerTests(_NoPlayersBase):
 
         self.assertEqual(queries["n"], 2)
         self.assertEqual(self.h.windows.posted, [])
+
+
+class GonePinTests(_NoPlayersBase):
+    """Sol r1 P2-1: allow_gone accepts only the gone set the guard pins."""
+
+    GONE = {"error": "process_not_found", "exit_code": 4}
+
+    def process_gone(self, pid: int) -> None:
+        self.h.guard.snapshots[pid] = dict(self.GONE)
+        self.h.windows.hwnd_of.pop(pid, None)
+        if pid in self.h.live:
+            self.h.live.remove(pid)
+
+    def phase_kills(self, name: str, pid: int) -> None:
+        def hook(phase: str, _warden: IdleWarden) -> None:
+            if phase == name:
+                self.process_gone(pid)
+
+        self.h.phases.append(hook)
+
+    def test_the_close_guard_accepts_only_the_gone_set_of_adoption(self) -> None:
+        # A client already gone at adoption may be gone; the server going
+        # gone during the countdown is not in that set and refuses the close.
+        self.h.abandon()
+        self.process_gone(802)
+        self.h.assert_abandoned(reason="client_gone")
+        self.phase_kills("countdown", 801)
+
+        self.assertEqual(self.h.drive(), "failed")
+
+        self.assertEqual(self.h._fail_detail(), "process_changed")
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(self.h.guard.terminate_calls, [])
+
+    def test_the_stop_guard_refuses_a_server_gone_after_adoption(self) -> None:
+        self.h.abandon()
+        self.phase_kills("waiting_exit", 801)
+
+        self.assertEqual(self.h.drive(), "failed")
+
+        self.assertEqual(self.h._fail_detail(), "process_changed")
+        self.assertEqual(self.h.guard.terminate_calls, [])
+
+    def test_the_stop_guard_still_allows_the_client_its_close_let_exit(self) -> None:
+        self.h.abandon()
+        self.phase_kills("waiting_exit", 802)
+
+        self.assertEqual(self.h.drive(), "fallback_stop")
+
+        self.assertEqual(
+            [record.pid for record in self.h.guard.terminate_calls], [801]
+        )
+        self.assertEqual(self.h.store.get("run-x").state, "EXITED")
+
+    def _boundary_guard(self, **overrides: object) -> dict[str, object]:
+        self.h.abandon()
+        expected = self.h.lifecycle.registered_identities("run-x")
+        self.process_gone(802)
+        guard: dict[str, object] = {
+            "operation": "close",
+            "session_id": "idle-warden-close",
+            "run_id": "run-x",
+            "expected": expected,
+            "gone": self.h.lifecycle.registered_gone_identities("run-x"),
+            "allow_gone": True,
+            "wall": self.h.wall_value,
+            "settings_path": self.h.settings,
+        }
+        guard.update(overrides)
+        return guard
+
+    def test_a_gone_first_target_refuses_the_whole_operation(self) -> None:
+        guard = self._boundary_guard()
+        self.h.enable()
+        run = self.h.store.get("run-x")
+        gone_record = next(record for record in run.processes if record.pid == 802)
+
+        first = self.h.lifecycle._idle_effect_boundary(
+            run, "run-x", guard, gone_record, first=True
+        )
+        later = self.h.lifecycle._idle_effect_boundary(
+            run, "run-x", guard, gone_record, first=False
+        )
+
+        self.assertEqual(first, ("operation", "process_not_found"))
+        self.assertEqual(later, ("target", "process_not_found"))
+
+    def test_allow_gone_without_the_pinned_gone_set_refuses(self) -> None:
+        guard = self._boundary_guard()
+        self.h.enable()
+        run = self.h.store.get("run-x")
+        pinned = guard["gone"]
+        del guard["gone"]
+        self.assertEqual(
+            self.h.lifecycle._idle_destruction_refusal(run, guard),
+            "process_changed",
+        )
+        guard["gone"] = ()
+        self.assertEqual(
+            self.h.lifecycle._idle_destruction_refusal(run, guard),
+            "process_changed",
+        )
+        guard["gone"] = pinned
+        self.assertIsNone(self.h.lifecycle._idle_destruction_refusal(run, guard))

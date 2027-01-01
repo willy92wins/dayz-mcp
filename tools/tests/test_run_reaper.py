@@ -484,6 +484,65 @@ class ReapPastAnotherInstallTest(unittest.TestCase):
         self.assertEqual(lifecycle.launched_processes_still_alive("run-dead"), ())
         self.assertEqual(lifecycle.reap_rejection_witness("run-dead"), ("clean", ()))
 
+    def test_a_diag_pid_that_identity_reports_gone_does_not_hold_the_reap(self) -> None:
+        """issue #660: a diag row for a pid gone by identity holds nothing.
+
+        The diag scan is a name census: it can still list the pid of a process
+        that exited while a handle keeps it, or a pid now reused. The identity
+        guard answers process_not_found for it, so it is not a survivor of the
+        run: the witness does not name it and the reap is not refused.
+        """
+
+        # The registered server gone by identity, plus a pid nobody registered.
+        self._dayz(152944, self.game / "DayZDiag_x64.exe")
+        self._dayz(160000, self.game / "DayZDiag_x64.exe")
+        self.guard.snapshots[160000] = {"error": "process_not_found", "exit_code": 4}
+        lifecycle = self._lifecycle(image_path_of=self._image_of)
+
+        self.assertEqual(lifecycle.launched_processes_still_alive("run-dead"), ())
+        self.assertEqual(lifecycle.reap_rejection_witness("run-dead"), ("clean", ()))
+        self.assertEqual(lifecycle.reap_dead_runs(), ["run-dead"])
+        self.assertEqual(self.store.get("run-dead").state, "EXITED")
+
+    def test_the_agent_reap_retires_past_a_diag_pid_gone_by_identity(self) -> None:
+        self._dayz(152944, self.game / "DayZDiag_x64.exe")
+        lifecycle = self._lifecycle(image_path_of=self._image_of)
+
+        result = lifecycle.reap_dead_run(IDENTITY_A, self.token_a, "run-dead")
+
+        self.assertEqual(result, {"ok": True, "run_id": "run-dead", "state": "EXITED"})
+
+    def test_a_diag_pid_the_guard_reads_live_still_holds_the_reap(self) -> None:
+        self._dayz(160000, self.game / "DayZDiag_x64.exe")
+        self.guard.snapshots[160000] = {
+            "pid": 160000,
+            "creation_time_utc": "2026-07-15T00:00:00.000000Z",
+            "executable_sha256": "a" * 64,
+            "command_line_sha256": "b" * 64,
+            "identity_scheme": "psutil-argv-v2",
+            "identity_complete": True,
+            "exit_code": 0,
+        }
+        lifecycle = self._lifecycle(image_path_of=self._image_of)
+
+        self.assertEqual(
+            lifecycle.launched_processes_still_alive("run-dead"), ("160000:diag",)
+        )
+        self.assertEqual(
+            lifecycle.reap_rejection_witness("run-dead"), ("alive", ("160000:diag",))
+        )
+        self._assert_held(lifecycle)
+
+    def test_an_unavailable_guard_on_a_diag_pid_still_holds_the_reap(self) -> None:
+        self._dayz(160000, self.game / "DayZDiag_x64.exe")
+        self.guard.snapshots[160000] = {"error": "guard_unavailable", "exit_code": 3}
+        lifecycle = self._lifecycle(image_path_of=self._image_of)
+
+        self.assertEqual(
+            lifecycle.launched_processes_still_alive("run-dead"), ("160000:diag",)
+        )
+        self._assert_held(lifecycle)
+
     def test_the_daemon_lifecycle_reads_process_images(self) -> None:
         state = loopback.ServerState("key")
         with patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "appdata")}):
