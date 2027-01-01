@@ -1012,6 +1012,9 @@ class _BoxProbes:
     foreign_ports_dayz_related: tuple[int, ...] = ()
     # 250f: registered pids the diag scan saw alive; None when it did not run.
     live_pids: frozenset[int] | None = None
+    # #659: registered player pids the identity guard reads as gone (pid
+    # absent) although the diag census still lists that pid.
+    gone_player_pids: frozenset[int] = field(default_factory=frozenset)
     # fb-6330: another instance's run that holds every foreign pid, or None.
     foreign_holder: Mapping[str, str] | None = None
     # Stuck DayZ processes: engine dialog, hang or CrashReporter child.
@@ -1155,7 +1158,9 @@ def _client_liveness(run: RunRecord, probes: _BoxProbes) -> str:
 
     A run without a client or offline record is a server alone: nobody can be
     playing in it, so it reads dead. An unknown diag scan never confirms a
-    death.
+    death. A pid the diag census lists only reads alive while the identity
+    guard does not read that record as gone (#659): a client gone by pid that
+    the census still lists is dead, not alive.
     """
 
     clients = [
@@ -1165,7 +1170,11 @@ def _client_liveness(run: RunRecord, probes: _BoxProbes) -> str:
         return "dead"
     if probes.live_pids is None:
         return "unknown"
-    return "alive" if any(pid in probes.live_pids for pid in clients) else "dead"
+    alive = any(
+        pid in probes.live_pids and pid not in probes.gone_player_pids
+        for pid in clients
+    )
+    return "alive" if alive else "dead"
 
 
 def _use_projection(
@@ -13761,6 +13770,32 @@ class ProcessLifecycle:
         )
         return self._snapshot_from_clocks(clock, runs, revision, bound, clocks)
 
+    def _identity_gone_player_pids(
+        self, runs: Sequence[RunRecord], listed: frozenset[int]
+    ) -> frozenset[int]:
+        """Player pids of these runs the identity guard reads as gone (#659).
+
+        Only a pid the diag census still lists is asked: one the census does
+        not list already reads dead without the guard. "gone" is the guard's
+        own verdict (pid absent), the same one the warden's close and
+        _players_already_gone accept. A foreign identity (pid reused by
+        another process) or one the guard cannot vouch for is not gone: the
+        warden refuses a foreign identity, so it is not a death to close for.
+        """
+
+        gone: set[int] = set()
+        for run in runs:
+            for record in run.processes:
+                if record.role not in _PLAYER_ROLES or record.pid not in listed:
+                    continue
+                try:
+                    kind, _reason = self._classify_registered_process(record)
+                except Exception:
+                    continue
+                if kind == "gone":
+                    gone.add(record.pid)
+        return frozenset(gone)
+
     def _collect_probes(self, snapshot: _BoxSnapshot) -> _BoxProbes:
         active = [run for run in snapshot.runs if run.state in _ACTIVE_STATES]
         registered_pids = {
@@ -13799,6 +13834,7 @@ class ProcessLifecycle:
             for process in observed
             if int(process["pid"]) in registered_pids
         )
+        gone_players = self._identity_gone_player_pids(active, live_pids)
         foreign: list[dict[str, object]] = []
         diag_foreign_pids: set[int] = set()
         for process in observed:
@@ -13835,6 +13871,7 @@ class ProcessLifecycle:
                 port_scan_known=False,
                 port_scan_reason=port_reason or "port_scan_unknown",
                 live_pids=live_pids,
+                gone_player_pids=gone_players,
                 stuck=stuck,
             )
         rows_by_pid: dict[int, dict[str, object]] = {}
@@ -13924,6 +13961,7 @@ class ProcessLifecycle:
                     sorted(foreign_ports_dayz_related)
                 ),
                 live_pids=live_pids,
+                gone_player_pids=gone_players,
                 stuck=stuck,
             )
         return _BoxProbes(
@@ -13936,6 +13974,7 @@ class ProcessLifecycle:
                 sorted(foreign_ports_dayz_related)
             ),
             live_pids=live_pids,
+            gone_player_pids=gone_players,
             stuck=stuck,
             foreign_holder=self._foreign_holder(
                 observed, diag_foreign_pids, rows_by_pid
