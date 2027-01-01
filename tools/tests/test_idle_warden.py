@@ -3078,3 +3078,107 @@ class FrozenServerTests(_NoPlayersBase):
 
         self.assertEqual(queries["n"], 2)
         self.assertEqual(self.h.windows.posted, [])
+
+
+class GonePinTests(_NoPlayersBase):
+    """Sol r1 P2-1: allow_gone accepts only the gone set the guard pins."""
+
+    GONE = {"error": "process_not_found", "exit_code": 4}
+
+    def process_gone(self, pid: int) -> None:
+        self.h.guard.snapshots[pid] = dict(self.GONE)
+        self.h.windows.hwnd_of.pop(pid, None)
+        if pid in self.h.live:
+            self.h.live.remove(pid)
+
+    def phase_kills(self, name: str, pid: int) -> None:
+        def hook(phase: str, _warden: IdleWarden) -> None:
+            if phase == name:
+                self.process_gone(pid)
+
+        self.h.phases.append(hook)
+
+    def test_the_close_guard_accepts_only_the_gone_set_of_adoption(self) -> None:
+        # A client already gone at adoption may be gone; the server going
+        # gone during the countdown is not in that set and refuses the close.
+        self.h.abandon()
+        self.process_gone(802)
+        self.h.assert_abandoned(reason="client_gone")
+        self.phase_kills("countdown", 801)
+
+        self.assertEqual(self.h.drive(), "failed")
+
+        self.assertEqual(self.h._fail_detail(), "process_changed")
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(self.h.guard.terminate_calls, [])
+
+    def test_the_stop_guard_refuses_a_server_gone_after_adoption(self) -> None:
+        self.h.abandon()
+        self.phase_kills("waiting_exit", 801)
+
+        self.assertEqual(self.h.drive(), "failed")
+
+        self.assertEqual(self.h._fail_detail(), "process_changed")
+        self.assertEqual(self.h.guard.terminate_calls, [])
+
+    def test_the_stop_guard_still_allows_the_client_its_close_let_exit(self) -> None:
+        self.h.abandon()
+        self.phase_kills("waiting_exit", 802)
+
+        self.assertEqual(self.h.drive(), "fallback_stop")
+
+        self.assertEqual(
+            [record.pid for record in self.h.guard.terminate_calls], [801]
+        )
+        self.assertEqual(self.h.store.get("run-x").state, "EXITED")
+
+    def _boundary_guard(self, **overrides: object) -> dict[str, object]:
+        self.h.abandon()
+        expected = self.h.lifecycle.registered_identities("run-x")
+        self.process_gone(802)
+        guard: dict[str, object] = {
+            "operation": "close",
+            "session_id": "idle-warden-close",
+            "run_id": "run-x",
+            "expected": expected,
+            "gone": self.h.lifecycle.registered_gone_identities("run-x"),
+            "allow_gone": True,
+            "wall": self.h.wall_value,
+            "settings_path": self.h.settings,
+        }
+        guard.update(overrides)
+        return guard
+
+    def test_a_gone_first_target_refuses_the_whole_operation(self) -> None:
+        guard = self._boundary_guard()
+        self.h.enable()
+        run = self.h.store.get("run-x")
+        gone_record = next(record for record in run.processes if record.pid == 802)
+
+        first = self.h.lifecycle._idle_effect_boundary(
+            run, "run-x", guard, gone_record, first=True
+        )
+        later = self.h.lifecycle._idle_effect_boundary(
+            run, "run-x", guard, gone_record, first=False
+        )
+
+        self.assertEqual(first, ("operation", "process_not_found"))
+        self.assertEqual(later, ("target", "process_not_found"))
+
+    def test_allow_gone_without_the_pinned_gone_set_refuses(self) -> None:
+        guard = self._boundary_guard()
+        self.h.enable()
+        run = self.h.store.get("run-x")
+        pinned = guard["gone"]
+        del guard["gone"]
+        self.assertEqual(
+            self.h.lifecycle._idle_destruction_refusal(run, guard),
+            "process_changed",
+        )
+        guard["gone"] = ()
+        self.assertEqual(
+            self.h.lifecycle._idle_destruction_refusal(run, guard),
+            "process_changed",
+        )
+        guard["gone"] = pinned
+        self.assertIsNone(self.h.lifecycle._idle_destruction_refusal(run, guard))
