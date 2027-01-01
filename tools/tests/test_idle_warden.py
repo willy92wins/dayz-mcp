@@ -2741,8 +2741,9 @@ class FrozenServerTests(_NoPlayersBase):
         ]
 
     def client_exits(self, *, still_listed: bool) -> None:
-        # The guard reads pid 802 by identity: gone. A diag scan that still
-        # lists the pid keeps use_reason null (run 3e92f14a, dead_roles client).
+        # The guard reads pid 802 by identity: gone. With still_listed the diag
+        # census goes on listing the pid (run 3e92f14a, dead_roles client): the
+        # identity guard still reads the client dead (#659).
         self.h.guard.snapshots[802] = {"error": "process_not_found", "exit_code": 4}
         self.h.windows.hwnd_of.pop(802, None)
         if not still_listed:
@@ -2785,11 +2786,14 @@ class FrozenServerTests(_NoPlayersBase):
     def test_gone_client_still_listed_and_frozen_server_is_stopped(self) -> None:
         self.h.abandon()
         self.client_exits(still_listed=True)
-        self.h.assert_abandoned()
-        self.assertIsNone(self.h.row(self.h.wall_value)["use_reason"])
+        self.h.assert_abandoned(reason="client_gone")
         warden = self.frozen_warden()
 
-        outcomes = self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1)
+        # A client_gone candidate waits WARNING_RETRY_S between warnings.
+        outcomes = []
+        for _ in range(WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1):
+            outcomes.append(warden.run_once())
+            self.h.wall_value += WARNING_RETRY_S + 1.0
 
         self.assertEqual(
             outcomes,
@@ -2797,6 +2801,61 @@ class FrozenServerTests(_NoPlayersBase):
             + ["fallback_stop"],
         )
         self.assertNotIn("notify_players", self.h.commands())
+        self.assertEqual(self.h.windows.posted, [(1801, 0x0010)])
+        self.assertEqual(self.h.store.get("run-x").state, "EXITED")
+
+    @slow_test
+    def test_gone_client_still_listed_of_another_generation_is_picked_and_stopped(
+        self,
+    ) -> None:
+        # #659: the client is gone by identity but the diag census still lists
+        # its pid. Before, the run read alive, the older generation kept it
+        # idle_waiting and _candidate never picked it: no warning, no count.
+        self.h.abandon(generation="gen-before")
+        self.client_exits(still_listed=True)
+        self.h.assert_abandoned(reason="client_gone")
+        warden = self.frozen_warden()
+
+        outcomes = []
+        for _ in range(WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1):
+            outcomes.append(warden.run_once())
+            self.h.wall_value += WARNING_RETRY_S + 1.0
+
+        self.assertEqual(
+            outcomes,
+            ["warning_failed"] * WARNING_FAILURES_BEFORE_SILENT_CLOSE
+            + ["fallback_stop"],
+        )
+        self.assertEqual(self.h.windows.posted, [(1801, 0x0010)])
+        self.assertEqual(self.h.store.get("run-x").state, "EXITED")
+
+    @slow_test
+    def test_gone_client_still_listed_without_a_bound_bridge_is_picked_and_stopped(
+        self,
+    ) -> None:
+        # #659: bridge_not_ready kept a gone-by-identity client's run
+        # idle_waiting, out of the warden's candidates for ever.
+        self.h.abandon()
+        self.client_exits(still_listed=True)
+        self.h.bindings.bound.discard("run-x")
+        self.h.assert_abandoned(reason="client_gone")
+        warden = self.frozen_warden()
+
+        outcomes = []
+        for _ in range(WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1):
+            outcomes.append(warden.run_once())
+            self.h.wall_value += WARNING_RETRY_S + 1.0
+
+        self.assertEqual(
+            outcomes,
+            ["warning_failed"] * WARNING_FAILURES_BEFORE_SILENT_CLOSE
+            + ["fallback_stop"],
+        )
+        # The first three warnings never reached the bridge (not_dispatchable);
+        # only the two players queries of the silent close did.
+        self.assertEqual(
+            self.h.commands(), ["query_all_players", "query_all_players"]
+        )
         self.assertEqual(self.h.windows.posted, [(1801, 0x0010)])
         self.assertEqual(self.h.store.get("run-x").state, "EXITED")
 
