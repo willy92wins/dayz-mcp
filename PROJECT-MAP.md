@@ -110,7 +110,7 @@ Documentos `.md` de la raíz; el mapa se excluye del inventario para evitar auto
 - `dayz-harness-apis.md` - 26 KB, touched 2026-11-01 (UTC)
 - `dayz-mcp-architecture.md` - 25 KB, touched 2026-11-10 (UTC)
 - `GATES.md` - 4 KB, touched 2026-11-01 (UTC)
-- `product-spec.md` - 78 KB, touched 2026-12-25 (UTC)
+- `product-spec.md` - 79 KB, touched 2027-01-01 (UTC)
 - `QUICKSTART.md` - 17 KB, touched 2026-12-25 (UTC)
 - `README.md` - 9 KB, touched 2026-12-25 (UTC)
 - `docs/README.md` - 2 KB, touched 2026-12-17 (UTC)
