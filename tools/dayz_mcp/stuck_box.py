@@ -992,7 +992,7 @@ def _close_windows_for(
     Dialogs are not touched here: only the captured terminal dialog of the
     evidence is posted to, and any other dialog of the process is left alone.
     ``before_post`` is the final gate of ``post_wm_close``: it runs after that
-    helper's PID read and immediately before PostMessageW.
+    helper's PID read; the owner is read again right before PostMessageW.
     """
     handles: list[int] = []
 
